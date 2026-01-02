@@ -1,0 +1,478 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = [
+#     "Pillow>=10.0.0",
+#     "imagehash>=4.3.0",
+#     "pyobjc-framework-Quartz>=10.0",
+#     "pyobjc-framework-Cocoa>=10.0",
+# ]
+# ///
+"""
+regioncap - Screenshot capture with region selection and change detection.
+
+Captures screenshots of a selected region at intervals, only saving when
+the content has changed.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import Quartz
+from Quartz import (
+    CGWindowListCreateImage,
+    CGRectMake,
+    kCGWindowListOptionOnScreenOnly,
+    kCGNullWindowID,
+)
+from PIL import Image
+import imagehash
+
+# Cocoa imports for selection overlay
+from AppKit import (
+    NSApplication,
+    NSWindow,
+    NSView,
+    NSColor,
+    NSBezierPath,
+    NSScreen,
+    NSBorderlessWindowMask,
+    NSEvent,
+    NSLeftMouseDown,
+    NSLeftMouseUp,
+    NSLeftMouseDragged,
+    NSKeyDown,
+)
+from Foundation import NSObject, NSRect, NSPoint, NSSize
+import objc
+
+
+def parse_region(region_str):
+    """Parse region string 'x,y,w,h' into tuple."""
+    try:
+        parts = [int(p.strip()) for p in region_str.split(",")]
+        if len(parts) != 4:
+            raise ValueError("Region must have 4 values: x,y,w,h")
+        x, y, w, h = parts
+        if w <= 0 or h <= 0:
+            raise ValueError("Width and height must be positive")
+        return x, y, w, h
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"Invalid region format: {e}")
+
+
+def capture_region_quartz(x, y, w, h):
+    """Capture a region of the screen using Quartz."""
+    # CGRectMake takes (x, y, width, height)
+    region = CGRectMake(x, y, w, h)
+
+    # Capture the region
+    image_ref = CGWindowListCreateImage(
+        region,
+        kCGWindowListOptionOnScreenOnly,
+        kCGNullWindowID,
+        0  # kCGWindowImageDefault
+    )
+
+    if image_ref is None:
+        return None
+
+    # Get image dimensions
+    width = Quartz.CGImageGetWidth(image_ref)
+    height = Quartz.CGImageGetHeight(image_ref)
+
+    # Create a bitmap context and draw the image
+    bytes_per_row = width * 4
+    color_space = Quartz.CGColorSpaceCreateDeviceRGB()
+
+    # Create a buffer for the image data
+    buffer_size = bytes_per_row * height
+    buffer = bytearray(buffer_size)
+
+    context = Quartz.CGBitmapContextCreate(
+        buffer,
+        width,
+        height,
+        8,  # bits per component
+        bytes_per_row,
+        color_space,
+        Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little
+    )
+
+    if context is None:
+        return None
+
+    # Draw the image into the context
+    Quartz.CGContextDrawImage(context, CGRectMake(0, 0, width, height), image_ref)
+
+    # Convert to PIL Image (BGRA -> RGBA)
+    img = Image.frombytes("RGBA", (width, height), bytes(buffer), "raw", "BGRA")
+
+    return img
+
+
+def capture_with_screencapture(x, y, w, h, quiet=False):
+    """Capture using screencapture command as fallback."""
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        tmp_path = f.name
+
+    try:
+        cmd = ["screencapture", "-R", f"{x},{y},{w},{h}"]
+        if quiet:
+            cmd.append("-x")
+        cmd.append(tmp_path)
+
+        subprocess.run(cmd, check=True, capture_output=True)
+
+        if os.path.exists(tmp_path):
+            img = Image.open(tmp_path)
+            img.load()  # Force load before we delete the file
+            return img.copy()
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    return None
+
+
+class SelectionView(NSView):
+    """Custom view that handles mouse events for region selection."""
+
+    def initWithFrame_(self, frame):
+        self = objc.super(SelectionView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self.start_point = None
+        self.current_point = None
+        self.selection_rect = None
+        self.is_selecting = False
+        return self
+
+    def drawRect_(self, rect):
+        # Draw semi-transparent overlay
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(0, 0, 0, 0.3).set()
+        NSBezierPath.fillRect_(rect)
+
+        # Draw selection rectangle if we have one
+        if self.selection_rect:
+            # Clear the selection area (make it transparent)
+            NSColor.clearColor().set()
+            NSBezierPath.fillRect_(self.selection_rect)
+
+            # Draw border around selection
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.2, 0.6, 1.0, 1.0).set()
+            path = NSBezierPath.bezierPathWithRect_(self.selection_rect)
+            path.setLineWidth_(2.0)
+            path.stroke()
+
+            # Draw dimensions label
+            w = int(self.selection_rect.size.width)
+            h = int(self.selection_rect.size.height)
+            if w > 0 and h > 0:
+                label = f"{w} × {h}"
+                # Draw label background
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(0, 0, 0, 0.7).set()
+                label_rect = NSRect(
+                    NSPoint(self.selection_rect.origin.x, self.selection_rect.origin.y - 25),
+                    NSSize(80, 20)
+                )
+                NSBezierPath.fillRect_(label_rect)
+
+    def mouseDown_(self, event):
+        self.start_point = event.locationInWindow()
+        self.current_point = self.start_point
+        self.is_selecting = True
+        self.updateSelectionRect()
+
+    def mouseDragged_(self, event):
+        if self.is_selecting:
+            self.current_point = event.locationInWindow()
+            self.updateSelectionRect()
+            self.setNeedsDisplay_(True)
+
+    def mouseUp_(self, event):
+        if self.is_selecting:
+            self.current_point = event.locationInWindow()
+            self.updateSelectionRect()
+            self.is_selecting = False
+            # Stop the application
+            NSApplication.sharedApplication().stop_(None)
+
+    def keyDown_(self, event):
+        # Escape key cancels selection
+        if event.keyCode() == 53:  # Escape
+            self.selection_rect = None
+            NSApplication.sharedApplication().stop_(None)
+
+    def updateSelectionRect(self):
+        if self.start_point and self.current_point:
+            x = min(self.start_point.x, self.current_point.x)
+            y = min(self.start_point.y, self.current_point.y)
+            w = abs(self.current_point.x - self.start_point.x)
+            h = abs(self.current_point.y - self.start_point.y)
+            self.selection_rect = NSRect(NSPoint(x, y), NSSize(w, h))
+
+    def acceptsFirstResponder(self):
+        return True
+
+
+def interactive_region_select():
+    """
+    Let user select a region interactively using a native overlay.
+    Returns (x, y, w, h) tuple in screen coordinates (top-left origin).
+    """
+    print("Drag to select a region. Press Escape to cancel.")
+
+    # Initialize the application
+    app = NSApplication.sharedApplication()
+
+    # Get the main screen
+    screen = NSScreen.mainScreen()
+    screen_frame = screen.frame()
+
+    # Create a borderless, transparent window covering the entire screen
+    window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        screen_frame,
+        NSBorderlessWindowMask,
+        2,  # NSBackingStoreBuffered
+        False
+    )
+
+    window.setLevel_(1000)  # Above everything
+    window.setOpaque_(False)
+    window.setBackgroundColor_(NSColor.clearColor())
+    window.setIgnoresMouseEvents_(False)
+    window.setAcceptsMouseMovedEvents_(True)
+
+    # Create our custom view
+    view = SelectionView.alloc().initWithFrame_(screen_frame)
+    window.setContentView_(view)
+    window.makeFirstResponder_(view)
+
+    # Show the window
+    window.makeKeyAndOrderFront_(None)
+
+    # Run the event loop until selection is complete
+    app.run()
+
+    # Get the selection
+    if view.selection_rect is None or view.selection_rect.size.width < 5 or view.selection_rect.size.height < 5:
+        print("Selection cancelled or too small.")
+        window.close()
+        return None
+
+    # Convert from Cocoa coordinates (bottom-left origin) to screen coordinates (top-left origin)
+    rect = view.selection_rect
+    screen_height = screen_frame.size.height
+
+    x = int(rect.origin.x)
+    # Flip Y coordinate
+    y = int(screen_height - rect.origin.y - rect.size.height)
+    w = int(rect.size.width)
+    h = int(rect.size.height)
+
+    window.close()
+
+    print(f"Selected region: x={x}, y={y}, w={w}, h={h}")
+    return x, y, w, h
+
+
+def get_mouse_position():
+    """Get current mouse position using Quartz."""
+    loc = Quartz.NSEvent.mouseLocation()
+    # Convert from bottom-left to top-left coordinate system
+    screen_height = Quartz.CGDisplayPixelsHigh(Quartz.CGMainDisplayID())
+    return int(loc.x), int(screen_height - loc.y)
+
+
+def interactive_region_select_mouse():
+    """
+    Interactive region selection using mouse tracking.
+    Returns (x, y, w, h) tuple.
+    """
+    print("Interactive region selection:")
+    print("  1. Move your mouse to the TOP-LEFT corner of the region")
+    print("  2. Press ENTER")
+    input()
+    x1, y1 = get_mouse_position()
+    print(f"  Top-left: ({x1}, {y1})")
+
+    print("  3. Move your mouse to the BOTTOM-RIGHT corner of the region")
+    print("  4. Press ENTER")
+    input()
+    x2, y2 = get_mouse_position()
+    print(f"  Bottom-right: ({x2}, {y2})")
+
+    # Calculate region
+    x = min(x1, x2)
+    y = min(y1, y2)
+    w = abs(x2 - x1)
+    h = abs(y2 - y1)
+
+    if w <= 0 or h <= 0:
+        print("Invalid selection: width and height must be positive.")
+        return None
+
+    print(f"\nSelected region: x={x}, y={y}, w={w}, h={h}")
+    return x, y, w, h
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Capture screenshots of a region, saving only when content changes.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s 60 5                      # 60s duration, capture every 5s
+  %(prog)s 60                        # 60s duration, continuous (save on change)
+  %(prog)s 0                         # Unlimited, continuous until Ctrl+C
+  %(prog)s -c 60 5                   # -c flag forces continuous mode
+  %(prog)s -R 100,100,800,600 30 2   # Fixed region, 30s, every 2s
+  %(prog)s -q -t 5 0 ./caps          # Quiet, threshold 5, unlimited, save to ./caps
+"""
+    )
+
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="Quiet mode (no screenshot sound)")
+    parser.add_argument("-t", "--threshold", type=int, default=0,
+                        help="Hash difference threshold (0-64, default: 0 = any change)")
+    parser.add_argument("-R", "--region", type=parse_region, metavar="x,y,w,h",
+                        help="Capture specific region (pixels from top-left)")
+    parser.add_argument("-m", "--mouse", action="store_true",
+                        help="Use mouse-based region selection instead of screencapture")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Show hash difference for each capture")
+    parser.add_argument("-c", "--continuous", action="store_true",
+                        help="Capture as fast as possible (ignore interval)")
+    parser.add_argument("total_seconds", type=int,
+                        help="Total duration to capture (seconds), 0 = unlimited")
+    parser.add_argument("interval_seconds", type=float, nargs="?", default=0,
+                        help="Interval between captures (seconds), 0 or omit = continuous")
+    parser.add_argument("output_dir", nargs="?", default=os.path.expanduser("~/Desktop"),
+                        help="Output directory (default: ~/Desktop)")
+
+    args = parser.parse_args()
+
+    # Validate arguments
+    if args.total_seconds < 0:
+        parser.error("total_seconds must be non-negative (0 = unlimited)")
+    if args.interval_seconds < 0:
+        parser.error("interval_seconds must be non-negative (0 = continuous)")
+    if args.threshold < 0 or args.threshold > 64:
+        parser.error("threshold must be between 0 and 64")
+
+    # Handle continuous mode
+    continuous_mode = args.continuous or args.interval_seconds == 0
+    interval = 0.05 if continuous_mode else args.interval_seconds  # Min 50ms to prevent CPU thrashing
+    unlimited_time = args.total_seconds == 0
+
+    # Ensure output directory exists
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Get region
+    if args.region:
+        x, y, w, h = args.region
+        print(f"Using region: x={x}, y={y}, w={w}, h={h}")
+    else:
+        # Interactive selection
+        if args.mouse:
+            region = interactive_region_select_mouse()
+        else:
+            region = interactive_region_select()
+
+        if region is None:
+            print("No region selected. Exiting.")
+            sys.exit(1)
+
+        x, y, w, h = region
+
+    # Print capture info
+    duration_str = "unlimited" if unlimited_time else f"{args.total_seconds}s"
+    interval_str = "continuous" if continuous_mode else f"every {args.interval_seconds}s"
+    print(f"\nCapturing region ({w}x{h}) for {duration_str}, {interval_str}")
+    print(f"Change threshold: {args.threshold}")
+    print(f"Output: {output_dir}")
+    print("Press Ctrl+C to stop.\n")
+
+    # Main capture loop
+    previous_hash = None
+    saved_count = 0
+    capture_count = 0
+    start_time = time.time()
+    end_time = None if unlimited_time else start_time + args.total_seconds
+
+    try:
+        while True:
+            loop_start = time.time()
+
+            # Check if we've exceeded the total time
+            if end_time is not None and loop_start >= end_time:
+                break
+
+            capture_count += 1
+
+            # Try Quartz first, fall back to screencapture
+            img = capture_region_quartz(x, y, w, h)
+            if img is None:
+                img = capture_with_screencapture(x, y, w, h, quiet=args.quiet)
+
+            if img is None:
+                print(f"Warning: Failed to capture screenshot #{capture_count}")
+                time.sleep(args.interval_seconds)
+                continue
+
+            # Calculate perceptual hash
+            current_hash = imagehash.phash(img)
+
+            # Compare with previous
+            if previous_hash is None:
+                # Always save first capture
+                should_save = True
+                diff = 0
+            else:
+                diff = current_hash - previous_hash
+                should_save = diff > args.threshold
+
+            if args.verbose:
+                status = "SAVE" if should_save else "skip"
+                print(f"  #{capture_count}: hash_diff={diff} (threshold={args.threshold}) → {status}")
+
+            if should_save:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = output_dir / f"regioncap_{timestamp}.png"
+                img.save(filename)
+                saved_count += 1
+                previous_hash = current_hash
+
+            # Sleep for the remaining interval time
+            elapsed_this_loop = time.time() - loop_start
+            sleep_time = max(0, interval - elapsed_this_loop)
+
+            # Don't sleep past end time (if not unlimited)
+            if end_time is not None:
+                time_remaining = end_time - time.time()
+                if time_remaining <= 0:
+                    break
+                sleep_time = min(sleep_time, time_remaining)
+
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+
+    # Summary
+    duration = time.time() - start_time
+    print(f"\nDone! Captured {capture_count} screenshots in {duration:.1f}s")
+    print(f"Saved {saved_count} (skipped {capture_count - saved_count} unchanged)")
+
+
+if __name__ == "__main__":
+    main()
